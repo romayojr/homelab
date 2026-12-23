@@ -27,10 +27,12 @@
   become: true
   become_method: sudo
   vars:
-    disk_threshold_pct: 75
     cleanup_target: /
     journal_vacuum_size: 100M
     guard_log: /var/log/pbs-disk-guard.log
+    # disk_threshold_pct intentionally NOT set here: play vars outrank
+    # inventory host vars. Use (disk_threshold_pct | default(75)) so an
+    # inventory line like "PBS.local disk_threshold_pct=20" can override.
 
   tasks:
     - name: Verify elevation actually reached root (fail loudly otherwise)
@@ -52,7 +54,7 @@
       ansible.builtin.debug:
         msg: >-
           PBS root {{ cleanup_target }} at {{ pbs_guard_used_pct }}%
-          (threshold {{ disk_threshold_pct }}%)
+          (threshold {{ disk_threshold_pct | default(75) }}%)
 
     - name: Append check result to guard log
       ansible.builtin.lineinfile:
@@ -61,12 +63,12 @@
         mode: '0644'
         line: >-
           {{ ansible_date_time.iso8601 }} root={{ pbs_guard_used_pct }}%
-          threshold={{ disk_threshold_pct }}%
-          action={{ 'clean' if pbs_guard_used_pct >= (disk_threshold_pct | int) else 'skip' }}
+          threshold={{ disk_threshold_pct | default(75) }}%
+          action={{ 'clean' if pbs_guard_used_pct >= (disk_threshold_pct | default(75) | int) else 'skip' }}
         state: present
 
     - name: Reclaim space (only at or above threshold)
-      when: pbs_guard_used_pct >= (disk_threshold_pct | int)
+      when: pbs_guard_used_pct >= (disk_threshold_pct | default(75) | int)
       block:
         - name: Record disk before cleanup
           ansible.builtin.command: df -h {{ cleanup_target }}
