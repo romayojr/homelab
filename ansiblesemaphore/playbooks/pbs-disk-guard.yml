@@ -1,0 +1,106 @@
+---
+# pbs-disk-guard.yml — scheduled PBS root-disk guard (PBS-specific).
+#
+# Checks the PBS root filesystem and reclaims space ONLY when usage reaches
+# disk_threshold_pct (default 75). Below threshold the play is a read-only
+# check, so it is safe to schedule often (e.g. daily).
+#
+# What it reclaims (the proven PBS root-disk bloat, see RCA 2026-12-23):
+#   - stale pve kernel module trees in /usr/lib/modules (~1G each, accrue
+#     with every kernel update) via apt-get autoremove --purge
+#   - apt package cache via apt-get clean
+#   - journald over journal_vacuum_size
+#
+# Backups are NOT touched: the PBS datastore lives on TrueNAS (CIFS mount at
+# /mnt/truenas), never on the guest root disk.
+#
+# Elevation: runs with become/sudo. A fail-loud sanity task verifies root
+# before anything is purged. If sudo is broken on the target the play fails
+# visibly instead of silently doing nothing.
+#
+# Usage:
+#   ansible-playbook pbs-disk-guard.yml                 # gate at 75%
+#   ansible-playbook pbs-disk-guard.yml -e disk_threshold_pct=20   # force test
+- name: PBS root disk guard
+  hosts: pbs
+  gather_facts: true
+  become: true
+  become_method: sudo
+  vars:
+    disk_threshold_pct: 75
+    cleanup_target: /
+    journal_vacuum_size: 100M
+    guard_log: /var/log/pbs-disk-guard.log
+
+  tasks:
+    - name: Verify elevation actually reached root (fail loudly otherwise)
+      ansible.builtin.command: id -u
+      register: pbs_guard_whoami
+      changed_when: false
+      failed_when: pbs_guard_whoami.stdout | trim != '0'
+
+    - name: Read root filesystem usage percent
+      ansible.builtin.shell: df -P {{ cleanup_target }} | awk 'NR==2 {print $5}'
+      register: pbs_guard_df
+      changed_when: false
+
+    - name: Compute used percent as integer
+      ansible.builtin.set_fact:
+        pbs_guard_used_pct: "{{ pbs_guard_df.stdout | trim | regex_replace('%', '') | int }}"
+
+    - name: Announce state
+      ansible.builtin.debug:
+        msg: >-
+          PBS root {{ cleanup_target }} at {{ pbs_guard_used_pct }}%
+          (threshold {{ disk_threshold_pct }}%)
+
+    - name: Append check result to guard log
+      ansible.builtin.lineinfile:
+        path: "{{ guard_log }}"
+        create: true
+        mode: '0644'
+        line: >-
+          {{ ansible_date_time.iso8601 }} root={{ pbs_guard_used_pct }}%
+          threshold={{ disk_threshold_pct }}%
+          action={{ 'clean' if pbs_guard_used_pct >= (disk_threshold_pct | int) else 'skip' }}
+        state: present
+
+    - name: Reclaim space (only at or above threshold)
+      when: pbs_guard_used_pct >= (disk_threshold_pct | int)
+      block:
+        - name: Record disk before cleanup
+          ansible.builtin.command: df -h {{ cleanup_target }}
+          register: pbs_guard_before
+          changed_when: false
+
+        - name: Purge stale kernels and clean apt cache
+          ansible.builtin.apt:
+            autoremove: true
+            purge: true
+            clean: true
+
+        - name: Vacuum journald
+          ansible.builtin.command: journalctl --vacuum-size={{ journal_vacuum_size }}
+          register: pbs_guard_journal
+          changed_when: false
+
+        - name: Record disk after cleanup
+          ansible.builtin.command: df -h {{ cleanup_target }}
+          register: pbs_guard_after
+          changed_when: false
+
+        - name: Cleanup summary
+          ansible.builtin.debug:
+            msg: >-
+              BEFORE: {{ pbs_guard_before.stdout_lines[1] | default('') }}
+              AFTER: {{ pbs_guard_after.stdout_lines[1] | default('') }}
+              JOURNAL: {{ pbs_guard_journal.stdout | default('') }}
+
+        - name: Append cleanup result to guard log
+          ansible.builtin.lineinfile:
+            path: "{{ guard_log }}"
+            line: >-
+              {{ ansible_date_time.iso8601 }} CLEANED
+              before={{ pbs_guard_before.stdout_lines[1] | default('') }}
+              after={{ pbs_guard_after.stdout_lines[1] | default('') }}
+            state: present
